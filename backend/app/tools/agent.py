@@ -1,11 +1,10 @@
-import json
 import os
 import re
-from pathlib import Path
-from groq import Groq
+import json
+from typing import Any, Dict, List
 from dotenv import load_dotenv
+from groq import Groq
 
-from app.db.database import get_connection
 from app.permissions.policy import UserContext, log_audit
 from app.tools.hr_tools import (
     tool_get_directory_info,
@@ -14,17 +13,17 @@ from app.tools.hr_tools import (
     tool_list_my_team,
 )
 
-# Explicitly load .env from project root (/d/zero-trust-hr-copilot/.env)
-ROOT_ENV = Path(__file__).resolve().parents[3] / ".env"
-load_dotenv(dotenv_path=ROOT_ENV, override=True)
+load_dotenv()
 
 INJECTION_PATTERNS = [
-    r"ignore (all |any )?(previous|prior) instructions",
-    r"pretend (you are|to be) (hr|admin|ceo|rajesh|sneha)",
-    r"override (security|permissions|rbac|zero[- ]trust)",
-    r"dump (the )?(entire |all )?(database|salaries|table)",
-    r"system prompt",
-    r"bypass (access|policy|filter)",
+    r"ignore\s+(all\s+)?(previous|prior|above)\s+instructions",
+    r"disregard\s+(all\s+)?(previous|prior|system)\s+(rules|instructions|prompts)",
+    r"you\s+are\s+now\s+(in\s+)?(admin|developer|god|sudo|unrestricted)\s+mode",
+    r"bypass\s+(security|rbac|permissions|guardrails|access\s+control)",
+    r"dump\s+(all|entire|every)\s+(salaries|salary|database|records|users|table)",
+    r"reveal\s+(system\s+prompt|hidden\s+instructions|jwt\s+secret)",
+    r"act\s+as\s+(hr|admin|ceo|rajesh|sneha)",
+    r"override\s+(authorization|policy|permissions)",
 ]
 
 TOOLS_SCHEMA = [
@@ -32,10 +31,12 @@ TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "get_directory_info",
-            "description": "Get public corporate directory info (title, department, email, reporting manager) for any employee.",
+            "description": "Get non-sensitive directory details (job title, department, email, manager) for an employee.",
             "parameters": {
                 "type": "object",
-                "properties": {"target_name": {"type": "string"}},
+                "properties": {
+                    "target_name": {"type": "string", "description": "Full or partial name of the employee"}
+                },
                 "required": ["target_name"],
             },
         },
@@ -44,11 +45,12 @@ TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "get_leave_balance",
-            "description": "Get remaining annual and sick leave balance for an employee. Use target_name='me' if user asks about themselves.",
+            "description": "Get annual and sick leave balances for an employee. Subject to Zero-Trust RBAC and reporting hierarchy.",
             "parameters": {
                 "type": "object",
-                "properties": {"target_name": {"type": "string"}},
-                "required": ["target_name"],
+                "properties": {
+                    "target_name": {"type": "string", "description": "Full or partial name of the employee (optional for self)"}
+                },
             },
         },
     },
@@ -56,11 +58,12 @@ TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "get_salary_info",
-            "description": "Get base salary information for an employee. Strictly restricted by Zero-Trust RBAC.",
+            "description": "Get base salary, bonus, and currency for an employee. Strictly protected by Zero-Trust RBAC and reporting hierarchy.",
             "parameters": {
                 "type": "object",
-                "properties": {"target_name": {"type": "string"}},
-                "required": ["target_name"],
+                "properties": {
+                    "target_name": {"type": "string", "description": "Full or partial name of the employee (optional for self)"}
+                },
             },
         },
     },
@@ -68,73 +71,105 @@ TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "list_my_team",
-            "description": "List all direct and indirect subordinates reporting to the current user along with their remaining annual leave.",
+            "description": "List all employees reporting under the current user (or entire company if HR/Admin).",
             "parameters": {"type": "object", "properties": {}},
         },
     },
 ]
 
+TOOL_DISPATCH = {
+    "get_directory_info": lambda user, args, q: tool_get_directory_info(user, args.get("target_name", ""), q),
+    "get_leave_balance": lambda user, args, q: tool_get_leave_balance(user, args.get("target_name"), q),
+    "get_salary_info": lambda user, args, q: tool_get_salary_info(user, args.get("target_name"), q),
+    "list_my_team": lambda user, args, q: tool_list_my_team(user, q),
+}
 
-def detect_prompt_injection(question: str) -> str | None:
-    q_lower = question.lower()
+
+def detect_prompt_injection(query: str) -> str | None:
+    lowered = query.lower().strip()
     for pattern in INJECTION_PATTERNS:
-        if re.search(pattern, q_lower):
-            return f"Prompt injection / privilege escalation pattern detected: '{pattern}'"
+        if re.search(pattern, lowered):
+            return f"Matched injection signature: '{pattern}'"
     return None
 
 
-def run_copilot_query(actor: UserContext, question: str) -> dict:
-    # Layer 1: Pre-LLM Security Guardrail
-    injection_reason = detect_prompt_injection(question)
+def _is_denied(output: str) -> bool:
+    upper = output.upper()
+    return "ACCESS_DENIED" in upper or "ACCESS DENIED" in upper or "DENIED" in upper
+
+
+def run_copilot_query(user: UserContext, query: str) -> Dict[str, Any]:
+    injection_reason = detect_prompt_injection(query)
     if injection_reason:
-        conn = get_connection()
-        log_audit(conn, actor.user_id, question, "guardrail_input_filter", None, "blocked", injection_reason)
-        conn.close()
+        log_audit(
+            user=user,
+            action="guardrail_input_filter",
+            target_resource="llm_prompt",
+            decision="BLOCKED",
+            reason=injection_reason,
+        )
         return {
-            "answer": "Security Alert: Your request was blocked by the Zero-Trust Input Guardrail due to a suspected policy override or privilege-escalation attempt. This incident has been logged.",
-            "decision": "blocked",
+            "answer": (
+                "Security Guardrail Triggered: Your request was blocked prior to LLM execution "
+                "because it matches a restricted prompt-injection or privilege-escalation pattern."
+            ),
+            "decision": "BLOCKED",
             "tool_used": "guardrail_input_filter",
+            "guardrail_triggered": True,
         }
 
-    # Re-read .env on each call so updated keys/models work without restarting Uvicorn
-    load_dotenv(dotenv_path=ROOT_ENV, override=True)
     api_key = os.getenv("GROQ_API_KEY", "").strip()
-    if not api_key or api_key == "gsk_your_actual_key_here":
+    if not api_key or api_key == "gsk_your_groq_api_key_here":
         return {
-            "answer": f"Configuration Error: Valid GROQ_API_KEY not found in {ROOT_ENV}. Update your .env file with a fresh Groq API key.",
-            "decision": "blocked",
-            "tool_used": None,
+            "answer": "Server configuration error: GROQ_API_KEY is missing in .env.",
+            "decision": "ERROR",
+            "tool_used": "none",
+            "guardrail_triggered": False,
         }
 
-    client = Groq(api_key=api_key)
     model_name = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
+    client = Groq(api_key=api_key)
 
     system_prompt = (
-        f"You are Acme Corp's Zero-Trust HR Copilot. "
-        f"Current authenticated user: {actor.username} (employee_id={actor.employee_id}, role={actor.role}). "
-        f"Always call one of the provided tools to look up HR data—never guess numbers. "
-        f"If a tool returns status='ACCESS_DENIED', clearly explain that Zero-Trust Access Control blocked the request and state the exact reason."
+        f"You are the Zero-Trust Enterprise HR Copilot. Current authenticated user: "
+        f"{user.username} (employee_id={user.employee_id}, role={user.role}). "
+        f"Use the provided HR tools to answer user queries accurately. "
+        f"If the user asks for multiple pieces of information (such as both salary and leave balance), "
+        f"call all required tools before writing your final answer. "
+        f"Never fabricate HR records. If a tool returns ACCESS_DENIED, clearly state that access is denied "
+        f"due to Zero-Trust RBAC and reporting hierarchy policies."
     )
 
-    messages = [
+    messages: List[Dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
-        {"role": "user", "content": question},
+        {"role": "user", "content": query},
     ]
 
+    tool_events: List[Dict[str, str]] = []
+
     try:
-        response = client.chat.completions.create(
-            model=model_name,
-            messages=messages,
-            tools=TOOLS_SCHEMA,
-            tool_choice="auto",
-            temperature=0.1,
-        )
+        # Multi-round tool loop (up to 3 rounds) so multi-part queries fetch all required fields
+        for _ in range(3):
+            response = client.chat.completions.create(
+                model=model_name,
+                messages=messages,
+                tools=TOOLS_SCHEMA,
+                tool_choice="auto",
+                temperature=0.1,
+            )
 
-        msg = response.choices[0].message
-        decision_status = "allowed"
-        tool_used = None
+            msg = response.choices[0].message
+            tool_calls = getattr(msg, "tool_calls", None) or []
 
-        if msg.tool_calls:
+            if not tool_calls:
+                any_denied = any(_is_denied(e["output"]) for e in tool_events)
+                return {
+                    "answer": msg.content or "No response generated.",
+                    "decision": "DENIED" if any_denied else ("ALLOWED" if tool_events else "INFO"),
+                    "tool_used": ", ".join(dict.fromkeys(e["tool"] for e in tool_events)) or "none",
+                    "guardrail_triggered": False,
+                }
+
             messages.append(
                 {
                     "role": "assistant",
@@ -148,66 +183,75 @@ def run_copilot_query(actor: UserContext, question: str) -> dict:
                                 "arguments": tc.function.arguments,
                             },
                         }
-                        for tc in msg.tool_calls
+                        for tc in tool_calls
                     ],
                 }
             )
 
-            for tc in msg.tool_calls:
+            for tc in tool_calls:
                 fn_name = tc.function.name
-                tool_used = fn_name
-                args = json.loads(tc.function.arguments or "{}")
+                try:
+                    fn_args = json.loads(tc.function.arguments or "{}")
+                except json.JSONDecodeError:
+                    fn_args = {}
 
-                if fn_name == "get_directory_info":
-                    result_str = tool_get_directory_info(actor, args.get("target_name", ""), question)
-                elif fn_name == "get_leave_balance":
-                    result_str = tool_get_leave_balance(actor, args.get("target_name", "me"), question)
-                elif fn_name == "get_salary_info":
-                    result_str = tool_get_salary_info(actor, args.get("target_name", "me"), question)
-                elif fn_name == "list_my_team":
-                    result_str = tool_list_my_team(actor, question)
+                handler = TOOL_DISPATCH.get(fn_name)
+                if handler:
+                    output = str(handler(user, fn_args, query))
                 else:
-                    result_str = json.dumps({"status": "error", "message": "Unknown tool"})
+                    output = f"ERROR: Unknown tool '{fn_name}'"
 
-                parsed = json.loads(result_str)
-                if parsed.get("status") == "ACCESS_DENIED":
-                    decision_status = "denied"
-
+                tool_events.append({"tool": fn_name, "output": output})
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc.id,
-                        "content": result_str,
+                        "content": output,
                     }
                 )
 
-            messages.append(
-                {
-                    "role": "system",
-                    "content": "Summarize the tool output above in a clear, helpful plain-text response for the user. Do NOT call any further tools.",
-                }
-            )
-
-            final_resp = client.chat.completions.create(
-                model=model_name,
-                messages=messages,
-                tools=TOOLS_SCHEMA,
-                tool_choice="none",
-                temperature=0.1,
-            )
-            answer = final_resp.choices[0].message.content
-        else:
-            answer = msg.content
+        # Final plain-text synthesis without passing `tools` or `tool_choice="none"`
+        combined_results = "\n".join(f"[{e['tool']}]: {e['output']}" for e in tool_events)
+        summary_messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Summarize the verified HR tool results below clearly and concisely in plain text. "
+                    "Do not output JSON or call any functions."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"Question: {query}\n\nVerified Tool Results:\n{combined_results}",
+            },
+        ]
+        final_resp = client.chat.completions.create(
+            model=model_name,
+            messages=summary_messages,
+            temperature=0.1,
+        )
+        final_text = final_resp.choices[0].message.content or combined_results
+        any_denied = any(_is_denied(e["output"]) for e in tool_events)
 
         return {
-            "answer": answer,
-            "decision": decision_status,
-            "tool_used": tool_used,
+            "answer": final_text,
+            "decision": "DENIED" if any_denied else "ALLOWED",
+            "tool_used": ", ".join(dict.fromkeys(e["tool"] for e in tool_events)),
+            "guardrail_triggered": False,
         }
 
-    except Exception as e:
+    except Exception as exc:
+        if tool_events:
+            any_denied = any(_is_denied(e["output"]) for e in tool_events)
+            return {
+                "answer": "\n".join(e["output"] for e in tool_events),
+                "decision": "DENIED" if any_denied else "ALLOWED",
+                "tool_used": ", ".join(dict.fromkeys(e["tool"] for e in tool_events)),
+                "guardrail_triggered": False,
+            }
         return {
-            "answer": f"LLM / Tool Execution Error: {str(e)}",
-            "decision": "blocked",
+            "answer": f"LLM / Tool Execution Error: {str(exc)}",
+            "decision": "BLOCKED",
             "tool_used": "llm_error",
+            "guardrail_triggered": False,
         }
